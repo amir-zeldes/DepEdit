@@ -22,7 +22,7 @@ from glob import glob
 import io
 from six import iteritems, iterkeys
 
-__version__ = "4.0.0.0"
+__version__ = "4.0.1.0"
 
 ALIASES = {"form":"text","upostag":"pos","xpostag":"cpos","feats":"morph","deprel":"func","deps":"head2","misc":"func2",
            "xpos": "cpos","upos":"pos"}
@@ -74,11 +74,13 @@ class Entity:
                 if len(self.tokens) > 0:
                     head = self.tokens[0]
                     for tok in self.tokens:
+                        if tok.is_super_tok:
+                            continue
                         if tok.func != "punct":
                             if tok.func == "root":
                                 head = tok
                                 break
-                            if tok.head < self.start or tok.head > self.end:
+                            elif float(tok.head) < float(self.start) or float(tok.head) > float(self.end):
                                 head = tok
                                 break
                     return head
@@ -95,7 +97,7 @@ class Entity:
 
 
 class ParsedToken:
-    __slots__ = ['id', 'text', 'lemma', 'pos', 'cpos', 'morph', 'head', 'func', 'edep', 'head2', 'func2', 'storage', 'storage2', 'storage3', 'num', 'child_funcs', 'position', 'is_super_tok', 'sentence']
+    __slots__ = ['id', 'text', 'lemma', 'pos', 'cpos', 'morph', 'head', 'func', 'edep', 'head2', 'func2', 'storage', 'storage2', 'storage3', 'num', 'child_funcs', 'position', 'is_super_tok', 'sentence', 'depedit']
 
     def __init__(self, tok_id, text, lemma, pos, cpos, morph, head, func, head2, func2, num, child_funcs, position, is_super_tok=False, tokoffset=0):
         self.id = tok_id
@@ -125,6 +127,7 @@ class ParsedToken:
         self.child_funcs = child_funcs
         self.position = position
         self.is_super_tok = is_super_tok
+        self.depedit = None  # Reference to the DepEdit object
 
     def __getattr__(self, item):
         if item.startswith("#S:"):
@@ -137,6 +140,11 @@ class ParsedToken:
                 return self.sentence.docname
             else:
                 return ""
+        elif item == "parent":  # This only works in the API after run_depedit() has been run
+            if self.depedit is not None:
+                return self.depedit.tokens[self.head] if self.head != 0 else None
+            else:
+                return None
 
     def __repr__(self):
         return str(self.text) + " (" + str(self.pos) + "/" + str(self.lemma) + ") " + "<-" + str(self.func)
@@ -159,6 +167,12 @@ class Sentence:
         self.docname = docname
         self.mentions = []
         self.tokens = []
+
+    def __repr__(self):
+        return " ".join([t.text for t in self.tokens])
+
+    def __str__(self):
+        return " ".join([t.text for t in self.tokens])
 
     def print_annos(self):
         anno_dict = dict((k, v) for k, v in iteritems(self.annotations))
@@ -493,6 +507,7 @@ class DepEdit:
             self.read_config_file(config_file)
         self.docname = self.input_mode = None
         self.ent_annos = []
+        self.tokens = []  # Filled with ParsedToken object list after run_depedit() completes
 
     def read_config_file(self, config_file, clear_transformations=False):
         """
@@ -1290,7 +1305,7 @@ class DepEdit:
         self.mentions = []
         self.sentences = []
         self.entities = defaultdict(list)
-        tokoffset = supertok_offset = sentlength = supertok_length = 0
+        tokoffset = supertok_offset = ellipsis_offset = sentlength = supertok_length = 0
         output_lines = []
         sentence_lines = []
         current_sentence = Sentence(sent_num=1, depedit_object=self, docname=filename)
@@ -1324,9 +1339,9 @@ class DepEdit:
                 _process_sentence(stepwise=stepwise, enhanced=enhanced)
                 sentence_lines = []
                 tokoffset += sentlength
-                supertok_offset += supertok_length
+                supertok_offset += supertok_length + ellipsis_offset
                 current_sentence = Sentence(sent_num=current_sentence.sent_num + 1,tokoffset=tokoffset, depedit_object=self, docname=filename)
-                sentlength = supertok_length = 0
+                sentlength = supertok_length = ellipsis_offset = 0
             if myline.startswith("#"):  # Preserve comment lines unless kill requested
                 if parse_entities and myline.startswith("# global.Entity"):
                     self.ent_annos = myline.split("=")[1].strip().split("-")
@@ -1407,7 +1422,10 @@ class DepEdit:
                 if super_tok:
                     supertok_length += 1
                 else:
-                    sentlength += 1
+                    if tok_id.endswith(".0"):
+                        sentlength += 1
+                    else:
+                        ellipsis_offset += 1
                     children[str(float(head_id) + tokoffset)].append(tok_id)
                     child_funcs[(float(head_id) + tokoffset)].append(cols[7])
 
@@ -1421,6 +1439,12 @@ class DepEdit:
         # Trailing whitespace
         rev = "".join(in_data)[::-1]
         white = re.match(r'\s*',rev).group()
+
+        self.tokens = {}
+        for tok in conll_tokens:
+            if tok != 0:
+                tok.depedit = self
+                self.tokens[tok.id] = tok
 
         return "\n".join(output_lines).strip() + white
 
